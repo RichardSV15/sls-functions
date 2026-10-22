@@ -7,6 +7,14 @@ import * as nodemailer from 'nodemailer';
 import twilio from 'twilio';
 import { prepareSmsBody } from './sms-text';
 import { summarizeServiceRequest } from './ai-digest';
+import {
+    LEAD_WATCHDOG_LOOKBACK_HOURS,
+    LEAD_WATCHDOG_MAX_PER_RUN,
+    LEAD_WATCHDOG_RECIPIENTS,
+    decideEscalation,
+    escalationMessage,
+    type WatchdogLead,
+} from './lead-watchdog';
 const PdfPrinter = require('pdfmake');
 
 
@@ -26,6 +34,10 @@ const cronSecret = defineSecret('CRON_SECRET');
 // Optional. Powers the concise service-request digest in the office SMS; when
 // unset the alert falls back to the enumerated body and nothing breaks.
 const anthropicKey = defineSecret('ANTHROPIC_API_KEY');
+// 'true' = the lead watchdog really texts the office; anything else = DRY-RUN
+// (it logs what it would send). Create it before the first deploy:
+//   printf '%s' false | firebase functions:secrets:set LEAD_WATCHDOG_SMS_ENABLED --data-file -
+const leadWatchdogSmsEnabled = defineSecret('LEAD_WATCHDOG_SMS_ENABLED');
 
 const allSecrets = [gmailPass, twilioSid, twilioToken, twilioPhone, anthropicKey];
 
@@ -993,6 +1005,116 @@ export const scheduledSmsRelay = functions
             console.error('[scheduledSmsRelay] request failed:', error?.message || error);
         }
 
+        return null;
+    });
+
+
+/**
+ * Lead response watchdog — every 15 minutes (Pacific).
+ *
+ * A live, non-spam request created in the last 48 h that has waited more than
+ * 2 BUSINESS hours (Mon–Sat 7:00 AM–7:30 PM) with no first contact
+ * (`firstContactAt`, written by the website when Jazz or the office logs the
+ * first text or call) and is still New gets ONE text to the office
+ * (LEAD_WATCHDOG_RECIPIENTS). `contactEscalatedAt` is claimed in a transaction
+ * BEFORE the send, so a lead is texted at most once even if two runs overlap.
+ *
+ * DRY-RUN unless the LEAD_WATCHDOG_SMS_ENABLED secret is exactly 'true': the
+ * run logs the text and marks the lead `contactEscalation.mode = 'dry_run'`
+ * (so the log does not repeat every 15 minutes). Rules: lead-watchdog.ts.
+ */
+export const leadResponseWatchdog = functions
+    .runWith({ secrets: [twilioSid, twilioToken, twilioPhone, leadWatchdogSmsEnabled], timeoutSeconds: 120 })
+    .pubsub.schedule('*/15 * * * *')
+    .timeZone('America/Los_Angeles')
+    .onRun(async () => {
+        const live = leadWatchdogSmsEnabled.value().trim() === 'true';
+        const nowMs = Date.now();
+        const db = admin.firestore();
+        const snap = await db
+            .collection('serviceRequests')
+            .where('timestamp', '>=', admin.firestore.Timestamp.fromMillis(nowMs - LEAD_WATCHDOG_LOOKBACK_HOURS * 3_600_000))
+            .get();
+
+        const due: { ref: FirebaseFirestore.DocumentReference; lead: WatchdogLead; businessMinutes: number; visitorId: string | null }[] = [];
+        for (const doc of snap.docs) {
+            const x = doc.data();
+            const lead: WatchdogLead = {
+                id: doc.id,
+                createdMs: x.timestamp?.toMillis?.() ?? null,
+                mode: x.mode,
+                status: x.status,
+                lostReason: x.lostReason,
+                dismissed: x.dismissed,
+                source: x.source,
+                leadStage: x.leadStage,
+                firstContactAt: x.firstContactAt,
+                contactEscalatedAt: x.contactEscalatedAt,
+                fullName: x.fullName,
+                phoneNumber: x.phoneNumber,
+                serviceType: x.serviceType,
+            };
+            const decision = decideEscalation(lead, nowMs);
+            if (decision.escalate) {
+                due.push({
+                    ref: doc.ref,
+                    lead,
+                    businessMinutes: decision.businessMinutes,
+                    visitorId: typeof x.visitorId === 'string' && x.visitorId ? x.visitorId.slice(0, 100) : null,
+                });
+            }
+        }
+        // Longest wait first; a backlog is capped per run.
+        due.sort((a, b) => (a.lead.createdMs ?? 0) - (b.lead.createdMs ?? 0));
+
+        let handled = 0;
+        for (const item of due) {
+            if (handled >= LEAD_WATCHDOG_MAX_PER_RUN) break;
+            // The office's own test visits are not leads.
+            if (item.visitorId) {
+                try {
+                    const v = await db.collection('analytics_visitors').doc(item.visitorId).get();
+                    if (v.exists && v.data()?.isInternal === true) continue;
+                } catch (error) {
+                    console.error('[leadResponseWatchdog] visitor check failed:', error);
+                }
+            }
+
+            // Claim first: at most one text per lead, ever.
+            const claimed = await db.runTransaction(async (tx) => {
+                const fresh = await tx.get(item.ref);
+                const f = fresh.data() || {};
+                if (f.contactEscalatedAt || f.firstContactAt) return false;
+                if ((typeof f.status === 'string' && f.status ? f.status : 'new') !== 'new') return false;
+                tx.update(item.ref, {
+                    contactEscalatedAt: admin.firestore.FieldValue.serverTimestamp(),
+                    contactEscalation: {
+                        mode: live ? 'sending' : 'dry_run',
+                        businessMinutes: item.businessMinutes,
+                        to: LEAD_WATCHDOG_RECIPIENTS.map((r) => r.phone),
+                    },
+                });
+                return true;
+            });
+            if (!claimed) continue;
+            handled++;
+
+            const body = escalationMessage(item.lead, item.businessMinutes);
+            if (!live) {
+                console.log(`[leadResponseWatchdog] DRY-RUN — would text ${LEAD_WATCHDOG_RECIPIENTS.map((r) => r.name).join(', ')}:\n${body}`);
+                continue;
+            }
+            try {
+                const sids = await sendSMS(body, { to: LEAD_WATCHDOG_RECIPIENTS.map((r) => r.phone) });
+                await item.ref.update({ 'contactEscalation.mode': 'sent', 'contactEscalation.sids': sids });
+                console.log(`[leadResponseWatchdog] texted the office about ${item.lead.id}: ${sids.join(', ')}`);
+            } catch (error: any) {
+                console.error(`[leadResponseWatchdog] SMS failed for ${item.lead.id}:`, error?.message || error);
+                await item.ref.update({ 'contactEscalation.mode': 'failed', 'contactEscalation.error': String(error?.message || error) });
+            }
+        }
+
+        console.log(`[leadResponseWatchdog] ${live ? 'LIVE' : 'DRY-RUN'}: ${snap.size} recent requests, ${due.length} due, ${handled} handled`);
         return null;
     });
 
