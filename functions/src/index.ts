@@ -197,8 +197,11 @@ function neighborOfferDetails(
     const nextSvcRaw = d.neighborOffer?.nextServiceDate;
     if (typeof nextSvcRaw === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(nextSvcRaw)) {
         const [y, m, day] = nextSvcRaw.split('-').map(Number);
-        const label = new Date(y, m - 1, day).toLocaleDateString('en-US', {
-            timeZone: 'America/Los_Angeles',
+        // UTC midnight read back in UTC: the calendar date stays put on any
+        // server clock. (new Date(y, m-1, d) is UTC midnight on Cloud Functions,
+        // and reading it in America/Los_Angeles printed the day before.)
+        const label = new Date(Date.UTC(y, m - 1, day)).toLocaleDateString('en-US', {
+            timeZone: 'UTC',
             weekday: 'short', month: 'short', day: 'numeric',
         });
         add(
@@ -422,8 +425,11 @@ function truckScanDetails(
     const nextSvcRaw = booking.nextServiceDate;
     if (typeof nextSvcRaw === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(nextSvcRaw)) {
         const [y, m, day] = nextSvcRaw.split('-').map(Number);
-        const label = new Date(y, m - 1, day).toLocaleDateString('en-US', {
-            timeZone: 'America/Los_Angeles',
+        // UTC midnight read back in UTC: the calendar date stays put on any
+        // server clock. (new Date(y, m-1, d) is UTC midnight on Cloud Functions,
+        // and reading it in America/Los_Angeles printed the day before.)
+        const label = new Date(Date.UTC(y, m - 1, day)).toLocaleDateString('en-US', {
+            timeZone: 'UTC',
             weekday: 'short', month: 'short', day: 'numeric',
         });
         add('First visit told', `${label} — the date shown on their screen`, label);
