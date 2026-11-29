@@ -30,6 +30,20 @@ import {
     totalCents,
     type DigestItem,
 } from './payment-digest';
+import {
+    DEFAULT_TEAM,
+    QUEUE_MAX_ATTEMPTS,
+    activePhones,
+    isQuietNow,
+    memberName,
+    plainRequestSummary,
+    queueItemDue,
+    quietRelease,
+    reactionRelayText,
+    readRoster,
+    requestSms,
+    type TeamMember,
+} from './team-delivery';
 const PdfPrinter = require('pdfmake');
 
 
@@ -64,27 +78,33 @@ const gmailUser = "RichardSV15@gmail.com";
 // self-/peer-sent Gmail unpredictably).
 const recipientEmails = ['RichardSV15@gmail.com', 'DanielSV17@gmail.com', 'SuarezLawnServices.LLC@gmail.com'];
 
-// Recipient phone numbers — get notification SMS blasts AND relayed team
-// replies (see handleIncomingSms). +15598091230 is the RS Office line.
-//
-// Keep this in step with TEAM_RECIPIENTS in the website repo
-// (lib/notifications/team-sms.ts): alerts are split across the two codebases,
-// so a number added to only one gets some alerts and not others.
-const recipientPhoneNumbers = ['+15595675330', '+15595677354', '+15595675328', '+15592136764', '+15592419140', '+15598091230'];
-// Map of team member phone numbers to names — recognized senders for the relay.
-//
-// A number must appear in BOTH lists to be a full member: this map is what makes
-// an incoming text a recognized team message, while the list above is who
-// receives. In one and not the other means someone who can listen but not speak
-// (or the reverse).
-const teamMembers: { [phoneNumber: string]: string } = {
-    '+15595675330': 'Richard',
-    '+15595677354': 'Daniel',
-    '+15595675328': 'Daniel (personal)',
-    '+15592136764': 'Julia',
-    '+15592419140': 'Inocencio',
-    '+15598091230': 'RS Office'
-};
+// Who gets team texts, and who the relay knows by name: ONE list, the Firestore
+// doc `settings/team_recipients`, edited by the office at /admin/notifications
+// (2026-11-29). Until then this file and the website each kept their own copy
+// and they drifted (Inocencio got request alerts and no payment alerts for
+// months). Rules and the fallback list: team-delivery.ts. A missing or broken
+// doc means the default team, never silence.
+let teamCache: { atMs: number; team: TeamMember[] } | null = null;
+
+async function loadTeam(): Promise<TeamMember[]> {
+    if (teamCache && Date.now() - teamCache.atMs < 60_000) return teamCache.team;
+    try {
+        const snap = await admin.firestore().collection('settings').doc('team_recipients').get();
+        teamCache = { atMs: Date.now(), team: readRoster(snap.exists ? snap.data() : null) };
+    } catch (err) {
+        console.error('Could not read the team list, using the last known one:', err);
+        if (!teamCache) return DEFAULT_TEAM.map((m) => ({ ...m }));
+    }
+    return teamCache!.team;
+}
+
+/** The phones a team text goes to: everyone on the list who is not paused. */
+async function teamPhones(): Promise<string[]> {
+    return activePhones(await loadTeam());
+}
+
+/** Every website and function team text reports its delivery here (website route). */
+const TEAM_SMS_STATUS_URL = 'https://www.suarezlawnservices.com/api/twilio/sms-status';
 
 
 
@@ -1320,11 +1340,6 @@ export const sendCompletionNotification = functions
         //
         // sendSMS() now also GSM-7 sanitizes and segment-caps every body, so the
         // caps here are about keeping the alert readable, not about delivery.
-        const truncateForSms = (text: string, max: number): string => {
-            const s = String(text).trim();
-            return s.length > max ? `${s.slice(0, max).trimEnd()}... [see email/link]` : s;
-        };
-
         const requestPhotoCount = Array.isArray(newValue.request_photo_urls)
             ? newValue.request_photo_urls.length
             : 0;
@@ -1351,96 +1366,38 @@ export const sendCompletionNotification = functions
             anthropicKey.value().trim() || undefined
         );
 
-        const smsLines: string[] = [];
-        smsLines.push(
-            isTruckScan
-                ? (truckBooked ? 'SLS: TRUCK SCAN — BOOKED!' : 'SLS: Truck scan lead (not booked)')
-                : 'SLS: New service request!!!'
-        );
-        smsLines.push('');
-        if (formattedTimestamp !== 'N/A') smsLines.push(`Time: ${formattedTimestamp}`);
-        smsLines.push(`Name: ${customerName}`);
-        if (newValue.phoneNumber) smsLines.push(`Phone: ${newValue.phoneNumber}`);
-        if (newValue.address) smsLines.push(`Address: ${newValue.address}`);
-        smsLines.push('');
-        if (aiDigest) {
-            smsLines.push(aiDigest);
-        } else {
-            smsLines.push(`Wants: ${serviceType} service`);
-            if (newValue.recurringFrequency) smsLines.push(`Frequency: ${newValue.recurringFrequency}`);
-
-            if (Array.isArray(newValue.recurringServices) && newValue.recurringServices.length > 0) {
-                newValue.recurringServices.forEach((item: string) => {
-                    if (item) smsLines.push(`- ${item}`);
-                });
-            } else if (typeof newValue.recurringServices === 'string' && newValue.recurringServices.trim().length > 0) {
-                smsLines.push(`Recurring: ${newValue.recurringServices}`);
-            }
-            // Guard with String(... || '') — legacy docs may omit these fields, and a
-            // throw here means NO notification at all.
-            if (String(newValue.oneTimeServices || '').length > 0) smsLines.push(`One-time: ${newValue.oneTimeServices}`);
-            if (String(newValue.landscapingServices || '').length > 0) smsLines.push(`Landscape: ${newValue.landscapingServices}`);
-        }
-        smsLines.push('');
-        // Link goes BEFORE the free-text details so it survives any truncation.
-        smsLines.push(`https://www.suarezlawnservices.com/service-request/${requestId}`);
-        if (customerEmail !== 'N/A') smsLines.push(`Email: ${customerEmail}`);
-
-        // Card-special selections sit AFTER the link (so the link always
-        // survives truncation) but BEFORE the customer's free text, which is the
-        // only part safe to lose — the bonus, the rush and the missing-card-photo
-        // warning all change what the crew does.
+        // Two segments, not four (Richard, 2026-11-29): who, where, what, the
+        // link. Rules: requestSms in team-delivery.ts. The card-special and
+        // truck rows stay whole because each one changes what the crew does.
         const neighborSmsLines = neighborRows
             .filter((r) => r.smsValue)
             .map((r) => `${r.label}: ${r.smsValue}`);
-        if (neighborSmsLines.length > 0) {
-            smsLines.push('');
-            smsLines.push('-- Card special --');
-            smsLines.push(...neighborSmsLines);
-            smsLines.push('');
-        }
-
-        // Same placement rule as the card block: after the link (so the link
-        // survives truncation), before any free text. Every row here changes
-        // what the office does — whether to call or email, whether money has
-        // been taken, and the price we already committed to on screen.
         const truckSmsLines = truckRows
             .filter((r) => r.smsValue)
             .map((r) => `${r.label}: ${r.smsValue}`);
-        if (truckSmsLines.length > 0) {
-            smsLines.push('');
-            smsLines.push('-- Truck scan --');
-            smsLines.push(...truckSmsLines);
-            smsLines.push('');
-        }
-        // Tighter free-text budget on card leads so the block above plus the
-        // notes still fit under the 1,000-char cap. Measured worst case (long
-        // name/email/address, every option selected, bonus not honored, next
-        // route date) lands just under it; anything past that only ever eats
-        // the trailing free text and ID line, never the link or the card
-        // block. Full notes are always in the email + dashboard link.
-        const freeTextMax =
-            neighborSmsLines.length > 0 || truckSmsLines.length > 0 ? 80 : 200;
-
-        // The digest already folded the notes and the photo count in; repeating
-        // them raw is what made the old body long in the first place.
-        if (!aiDigest) {
-            if (newValue.optionalDetails) smsLines.push(`Optional: ${truncateForSms(newValue.optionalDetails, freeTextMax)}`);
-            if (newValue.additionalInfo) smsLines.push(`Additional: ${truncateForSms(newValue.additionalInfo, freeTextMax)}`);
-            if (requestPhotoCount > 0) {
-                smsLines.push(`Additional images: ${requestPhotoCount}`);
-            }
-            // The card block already says whether the price photo landed — don't say
-            // it twice on a neighbor lead.
-            if (newValue.special_offer_photo_url != null && neighborSmsLines.length === 0) {
-                smsLines.push('Promo image: Yes!');
-            }
-        }
-        smsLines.push(`ID: ${requestId}`);
-        const textMessageBody = smsLines.join('\n');
-        // sendSMS() applies the GSM-7 sanitize + 6-segment cap for us, so there
-        // is no second length guard here. Doing it twice is how the old `…`
-        // suffix got introduced and forced UCS-2 (Twilio 30019).
+        const textMessageBody = requestSms({
+            headline: isTruckScan
+                ? (truckBooked ? 'SLS: TRUCK SCAN - BOOKED' : 'SLS: Truck scan lead (not booked)')
+                : 'SLS: New request',
+            name: customerName,
+            phone: newValue.phoneNumber,
+            address: newValue.address,
+            // A truck scan has no notes; its rows below say the plan and price.
+            summary: isTruckScan ? null : (aiDigest || plainRequestSummary({
+                serviceType,
+                recurringFrequency: newValue.recurringFrequency,
+                recurringServices: newValue.recurringServices,
+                oneTimeServices: newValue.oneTimeServices,
+                landscapingServices: newValue.landscapingServices,
+                optionalDetails: newValue.optionalDetails,
+                additionalInfo: newValue.additionalInfo,
+                photoCount: requestPhotoCount,
+            })),
+            link: `https://www.suarezlawnservices.com/service-request/${requestId}`,
+            cardLines: neighborSmsLines,
+            truckLines: truckSmsLines,
+        });
+        // sendSMS() applies the GSM-7 sanitize + 6-segment cap.
 
         const mode = newValue.mode || 'live';
 
@@ -1488,7 +1445,9 @@ export const sendCompletionNotification = functions
 
             console.log('LIVE MODE: Sending email');
             try {
-                await sendEmail('New Service Request', messageBody);
+                // The name is in the subject so Gmail does not fold every
+                // request into one "New Service Request" thread.
+                await sendEmail(`${isTruckScan ? 'Truck scan' : 'New request'} - ${customerName}${serviceType !== 'N/A' ? ` (${serviceType})` : ''}`, messageBody);
                 console.log('Email sent successfully');
                 notifications.email = { status: 'sent', to: recipientEmails };
             } catch (error) {
@@ -1504,7 +1463,7 @@ export const sendCompletionNotification = functions
                 // "accepted" — final per-recipient delivery status arrives via
                 // the twilioSmsStatus callback and is recorded under
                 // notifications.sms.delivery.{sid}.
-                notifications.sms = { status: 'accepted', sids, to: recipientPhoneNumbers };
+                notifications.sms = { status: 'accepted', sids, to: await teamPhones() };
             } catch (error) {
                 console.error('Error sending SMS:', error);
                 notifications.sms = { status: 'failed', error: String(error) };
@@ -1585,12 +1544,26 @@ export const twilioSmsStatus = functions
                 },
             }, { merge: true });
 
+            // The same row the website's status route writes, so the team list
+            // on /admin/notifications counts new-request texts too.
+            try {
+                await admin.firestore().collection('team_sms_log').doc(messageSid).set({
+                    to,
+                    status: messageStatus,
+                    errorCode,
+                    updatedAtMs: Date.now(),
+                    ...(prevStatus ? {} : { firstAtMs: Date.now() }),
+                }, { merge: true });
+            } catch (error) {
+                console.error('Could not write the delivery log:', error);
+            }
+
             // Terminal failure → alert the team by email (a different failure
             // domain than SMS). Guard against duplicate callbacks for the same
             // terminal status.
             const isFailure = messageStatus === 'undelivered' || messageStatus === 'failed';
             if (isFailure && prevStatus !== messageStatus) {
-                const name = teamMembers[to] || to;
+                const name = memberName(await loadTeam(), to) || to;
                 console.error(`SMS to ${to} ${messageStatus} (error ${errorCode}) for request ${requestId}`);
                 try {
                     await sendEmail(
@@ -1960,7 +1933,8 @@ export const sendPaymentReceivedNotification = functions
         }
 
         try {
-            await sendSMS(smsBody);
+            // Money that is in needs nobody at night: it waits for 7 AM.
+            await sendSMS(smsBody, { quiet: true });
             console.log('Payment received SMS sent');
         } catch (error) {
             console.error('Error sending payment received SMS:', error);
@@ -2055,7 +2029,7 @@ export const paymentDigest = functions
             const stuckSnap = await db.collection('payment_digests').where('status', '==', 'sending').get();
             for (const doc of stuckSnap.docs) {
                 if (nowMs - (doc.data().createdAtMs || 0) < DIGEST_STUCK_MINUTES * 60_000) continue;
-                await doc.ref.update({ status: 'failed', failedPhones: recipientPhoneNumbers, error: 'never finished sending' });
+                await doc.ref.update({ status: 'failed', failedPhones: await teamPhones(), error: 'never finished sending' });
             }
         } catch (err) {
             console.error('[paymentDigest] stuck pass failed:', err);
@@ -2085,6 +2059,9 @@ export const paymentDigest = functions
         } catch (err) {
             console.error('[paymentDigest] retry pass failed:', err);
         }
+
+        // Renewals that finish their wait at night leave at 7 AM (quiet hours).
+        if (await quietHoursOn() && isQuietNow(nowMs)) return null;
 
         // 2. What is waiting.
         const waiting = await db.collection('payment_alert_queue').where('digestId', '==', null).limit(DIGEST_MAX_ITEMS * 2).get();
@@ -2141,7 +2118,7 @@ export const paymentDigest = functions
             }
 
             // 4. Send. Nothing below may undo the claim.
-            const result = await sendDigestSms(body, recipientPhoneNumbers);
+            const result = await sendDigestSms(body, await teamPhones());
             await digestRef.update({
                 status: result.failed.length ? 'failed' : 'sent',
                 sentPhones: result.sent,
@@ -2321,7 +2298,7 @@ async function notifyCancellation(
     }
 
     try {
-        await sendSMS(smsBody);
+        await sendSMS(smsBody, { quiet: true });
         console.log('Cancellation SMS sent');
     } catch (error) {
         console.error('Error sending cancellation SMS:', error);
@@ -2403,7 +2380,8 @@ export const handleIncomingSms = functions
                 return;
             }
 
-            const senderName = teamMembers[fromNumber];
+            const team = await loadTeam();
+            const senderName = memberName(team, fromNumber);
             if (!senderName) {
                 // Not a team member — a customer replying to the notification
                 // line. Instead of dropping it: look them up by phone to find
@@ -2460,7 +2438,7 @@ export const handleIncomingSms = functions
                         ? `📩 Customer reply from ${who}${tag}: ${messageBody}${mediaNote}`
                         : `📩 Customer ${who}${tag} sent ${mediaUrls.length} attachment(s)`;
                     const target = toE164(monitoredPhone);
-                    const targets = target ? [target] : recipientPhoneNumbers;
+                    const targets = target ? [target] : activePhones(team);
                     try {
                         const client = twilio(twilioSid.value().trim(), authToken);
                         await Promise.allSettled(targets.map((to) =>
@@ -2485,7 +2463,26 @@ export const handleIncomingSms = functions
                 return;
             }
 
-            const recipients = recipientPhoneNumbers.filter((n) => n !== fromNumber);
+            // Paused members get nothing; the sender never gets their own text.
+            const recipients = team.filter((m) => !m.paused && m.phone !== fromNumber).map((m) => m.phone);
+
+            // A "Liked" tap arrives as a new text holding the whole alert it
+            // reacts to. Relay one short line, not the alert again.
+            const reaction = mediaUrls.length === 0 ? reactionRelayText(senderName, messageBody) : undefined;
+            if (reaction === null) {
+                respondTwiml();
+                return;
+            }
+            if (typeof reaction === 'string') {
+                try {
+                    await sendSMS(reaction, { to: recipients });
+                    console.log(`Relayed ${senderName}'s reaction to ${recipients.length} staff`);
+                } catch (error) {
+                    console.error('Reaction relay failed:', error);
+                }
+                respondTwiml();
+                return;
+            }
 
             // This account enforces HTTP auth on inbound media (anonymous GET
             // → 401), so Twilio's MMS sender can't fetch the original
@@ -2526,6 +2523,7 @@ export const handleIncomingSms = functions
                     body: text,
                     from: twilioNumber,
                     to,
+                    statusCallback: TEAM_SMS_STATUS_URL,
                     ...(rehostedUrls.length > 0 ? { mediaUrl: rehostedUrls } : {}),
                 })
             ));
@@ -2582,33 +2580,131 @@ async function sendEmail(
     await transporter.sendMail(mailOptions);
 }
 
+/** The "Quiet hours" switch on /admin/notifications. Unreadable = off: send now. */
+async function quietHoursOn(): Promise<boolean> {
+    try {
+        const snap = await admin.firestore().collection('settings').doc('notifications').get();
+        return !snap.exists || snap.data()?.quietHoursEnabled !== false;
+    } catch (err) {
+        console.error('Could not read the quiet-hours switch, sending now:', err);
+        return false;
+    }
+}
+
 /**
- * Sends SMS messages using Twilio.
+ * Text the team (or `options.to`). The body is forced into GSM-7 and capped.
  *
- * @param {string} body - The SMS message body.
- * @return {Promise<void>} - A promise that resolves when all SMS messages are sent.
+ * `quiet: true` marks a text nobody acts on at night (money in, a
+ * cancellation). From 9 PM to 7 AM Pacific it is written to `team_text_queue`
+ * and `teamTextQueue` sends it at 7 AM. Returns no SIDs in that case.
+ *
+ * One bad number does not fail the others: the call throws only when NO phone
+ * accepted the text.
  */
 async function sendSMS(
     body: string,
     options?: {
         to?: string[];
-        /** Twilio status-callback URL — Twilio POSTs delivery updates
-         *  (sent/delivered/undelivered/failed) per message. */
+        /** Twilio status-callback URL. Default: the website's delivery log. */
         statusCallback?: string;
+        quiet?: boolean;
     }
 ): Promise<string[]> {
-    const client = twilio(twilioSid.value().trim(), twilioToken.value().trim());
-    const targets = options?.to || recipientPhoneNumbers;
-    // Every outbound SMS goes through here, so this is the one place that can
-    // guarantee we never hand Twilio a UCS-2 body again (see sms-text.ts).
     const safeBody = prepareSmsBody(body);
-    const messages = await Promise.all(targets.map((phoneNumber) =>
+    if (options?.quiet) {
+        const release = quietRelease(Date.now());
+        if (release !== null && await quietHoursOn()) {
+            try {
+                await admin.firestore().collection('team_text_queue').add({
+                    kind: 'quiet_hours',
+                    source: 'functions',
+                    body: safeBody,
+                    ...(options.to ? { to: options.to } : {}),
+                    sendAfterMs: release,
+                    status: 'waiting',
+                    attempts: 0,
+                    createdAtMs: Date.now(),
+                    createdAt: admin.firestore.FieldValue.serverTimestamp(),
+                });
+                console.log(`Quiet hours: text held until ${new Date(release).toISOString()}`);
+                return [];
+            } catch (err) {
+                console.error('Could not hold the text, sending now:', err);
+            }
+        }
+    }
+    const client = twilio(twilioSid.value().trim(), twilioToken.value().trim());
+    const targets = options?.to || await teamPhones();
+    const results = await Promise.allSettled(targets.map((phoneNumber) =>
         client.messages.create({
             body: safeBody,
             from: twilioPhone.value().trim(),
             to: phoneNumber,
-            ...(options?.statusCallback ? { statusCallback: options.statusCallback } : {}),
+            statusCallback: options?.statusCallback || TEAM_SMS_STATUS_URL,
         })
     ));
-    return messages.map((m) => m.sid);
+    const sids: string[] = [];
+    let lastError: unknown = null;
+    results.forEach((r, i) => {
+        if (r.status === 'fulfilled') sids.push(r.value.sid);
+        else {
+            lastError = r.reason;
+            console.error(`SMS to ${targets[i]} was refused:`, r.reason);
+        }
+    });
+    if (!sids.length && targets.length) throw lastError || new Error('No phone accepted the text');
+    return sids;
 }
+
+/**
+ * Held team texts — every 5 minutes (Pacific).
+ *
+ * `team_text_queue` holds texts that must not leave yet: a money alert written
+ * during quiet hours (leaves at 7 AM), and the website's "customer added
+ * photos" alert, which waits for 10 quiet minutes so three uploads are one
+ * text. Each doc carries its finished `body` and `sendAfterMs`.
+ *
+ * A doc is claimed ('sending') in a transaction before the send, so two runs
+ * cannot send it twice. One still 'sending' after 15 minutes died mid-send and
+ * is sent again (3 attempts in total).
+ */
+export const teamTextQueue = functions
+    .runWith({ secrets: allSecrets, timeoutSeconds: 120 })
+    .pubsub.schedule('*/5 * * * *')
+    .timeZone('America/Los_Angeles')
+    .onRun(async () => {
+        const db = admin.firestore();
+        const nowMs = Date.now();
+        const col = db.collection('team_text_queue');
+        const [waiting, sending] = await Promise.all([
+            col.where('status', '==', 'waiting').limit(200).get(),
+            col.where('status', '==', 'sending').limit(50).get(),
+        ]);
+        const due = [...waiting.docs, ...sending.docs].filter((d) => queueItemDue(d.data(), nowMs));
+        for (const doc of due) {
+            const claimed = await db.runTransaction(async (tx) => {
+                const fresh = await tx.get(doc.ref);
+                const d = fresh.data();
+                if (!fresh.exists || !d || !queueItemDue(d, Date.now())) return null;
+                const attempts = (Number(d.attempts) || 0) + 1;
+                if (attempts > QUEUE_MAX_ATTEMPTS) {
+                    tx.update(doc.ref, { status: 'gave_up' });
+                    return null;
+                }
+                tx.update(doc.ref, { status: 'sending', claimedAtMs: Date.now(), attempts });
+                return d;
+            });
+            if (!claimed || !claimed.body) continue;
+            try {
+                const to = Array.isArray(claimed.to) && claimed.to.length ? claimed.to as string[] : undefined;
+                const sids = await sendSMS(String(claimed.body), to ? { to } : undefined);
+                await doc.ref.update({ status: 'sent', sids, sentAt: admin.firestore.FieldValue.serverTimestamp() });
+                console.log(`[teamTextQueue] ${doc.id} (${claimed.kind || 'held'}) sent to ${sids.length} phones`);
+            } catch (err: any) {
+                // Stays 'sending': the stuck rule sends it again in 15 minutes.
+                await doc.ref.update({ error: String(err?.message || err) }).catch(() => undefined);
+                console.error(`[teamTextQueue] ${doc.id} failed:`, err);
+            }
+        }
+        return null;
+    });

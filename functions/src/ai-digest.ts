@@ -15,11 +15,11 @@ import Anthropic from '@anthropic-ai/sdk';
 const MODEL = process.env.SERVICE_REQUEST_DIGEST_MODEL || 'claude-haiku-4-5-20251001';
 
 /** Hard ceiling on the digest so it can't eat the SMS segment budget. */
-const MAX_DIGEST_CHARS = 320;
+const MAX_DIGEST_CHARS = 115;
 
 const SYSTEM_PROMPT = `You compress lawn-care service requests into a text message for the Suarez Lawn Services crew.
 
-Write 1-3 short lines, under 300 characters total. No greeting, no sign-off, no preamble.
+Write 1-2 short lines, under 115 characters total. The office reads the rest behind a link. No greeting, no sign-off, no preamble.
 
 Always state, when present:
 - the cadence in plain words (weekly, every 2 weeks, every 4 weeks, monthly, one-time)
