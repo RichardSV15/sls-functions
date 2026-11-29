@@ -18,8 +18,10 @@ import {
 import {
     DIGEST_MAX_ATTEMPTS,
     DIGEST_MAX_ITEMS,
+    DIGEST_STUCK_MINUTES,
     FIRST_PAYMENT_WAIT_MS,
-    NEW_PLAN_WAIT_MS,
+    NEW_PLAN_MAX_WAIT_MS,
+    NEW_PLAN_POLL_MS,
     digestDue,
     digestEmail,
     digestText,
@@ -1690,14 +1692,16 @@ export const sendNewSubscriptionNotification = functions
 
         // The first payment goes in THIS text (2026-11-29): a new plan that paid
         // on day one used to text the team twice, "new plan" then "payment
-        // received". Stripe's invoice.paid lands within a second or two of the
-        // plan doc, in either order, so wait a moment and claim what is there.
-        // A payment that lands later is not claimed and texts by itself.
+        // received". The payment doc lands 0 to 16 s after the plan doc, so
+        // look every 6 s for up to 24 s and claim what is there. A payment that
+        // lands later is not claimed and texts by itself.
         let paidTodayCents = 0;
         if (data.lineRole !== 'additional' && !data.syncedFromStripe) {
             try {
-                await sleep(NEW_PLAN_WAIT_MS);
-                paidTodayCents = await claimFirstPayments(subId);
+                for (let waited = 0; waited < NEW_PLAN_MAX_WAIT_MS && paidTodayCents === 0; waited += NEW_PLAN_POLL_MS) {
+                    await sleep(NEW_PLAN_POLL_MS);
+                    paidTodayCents = await claimFirstPayments(subId);
+                }
             } catch (err) {
                 console.error('Could not look for the first payment, alert goes without it:', err);
             }
@@ -2034,6 +2038,29 @@ export const paymentDigest = functions
         const db = admin.firestore();
         const nowMs = Date.now();
 
+        // The Payment Received switch can go off while renewals wait. Then
+        // nothing is texted: the digest is recorded as 'muted'.
+        let muted = false;
+        try {
+            const settingsSnap = await db.collection('settings').doc('notifications').get();
+            muted = settingsSnap.exists && settingsSnap.data()?.paymentReceivedAlertEnabled === false;
+        } catch (err) {
+            console.error('[paymentDigest] could not read settings, sending:', err);
+        }
+
+        // 0. A digest that was claimed and never finished (the run died between
+        // the claim and the send). Its payments are stamped, so nothing else
+        // will ever text them: send it again. A second copy beats silence.
+        try {
+            const stuckSnap = await db.collection('payment_digests').where('status', '==', 'sending').get();
+            for (const doc of stuckSnap.docs) {
+                if (nowMs - (doc.data().createdAtMs || 0) < DIGEST_STUCK_MINUTES * 60_000) continue;
+                await doc.ref.update({ status: 'failed', failedPhones: recipientPhoneNumbers, error: 'never finished sending' });
+            }
+        } catch (err) {
+            console.error('[paymentDigest] stuck pass failed:', err);
+        }
+
         // 1. A digest whose text did not reach everyone.
         try {
             const failedSnap = await db.collection('payment_digests').where('status', '==', 'failed').get();
@@ -2089,23 +2116,27 @@ export const paymentDigest = functions
                 tx.create(digestRef, {
                     createdAt: admin.firestore.FieldValue.serverTimestamp(),
                     createdAtMs: nowMs,
-                    status: shadow ? 'dry_run' : 'sending',
+                    status: shadow ? 'dry_run' : muted ? 'muted' : 'sending',
                     count: list.length,
                     totalCents: totalCents(list),
                     firstPaidAtMs: Math.min(...list.map((i) => i.paidAtMs)),
                     lastPaidAtMs: Math.max(...list.map((i) => i.paidAtMs)),
                     items: list,
-                    smsBody: digestText(list, digestRef.id),
-                    attempts: shadow ? 0 : 1,
+                    smsBody: digestText(list, digestRef.id, nowMs),
+                    attempts: shadow || muted ? 0 : 1,
                 });
                 for (const f of open) tx.update(f.ref, { digestId: digestRef.id });
                 return list;
             });
             if (!items.length) continue;
 
-            const body = digestText(items, digestRef.id);
+            const body = digestText(items, digestRef.id, nowMs);
             if (shadow) {
                 console.log(`[paymentDigest] DRY-RUN ${digestRef.id}: ${items.length} payments already texted one by one. The digest would say:\n${body}`);
+                continue;
+            }
+            if (muted) {
+                console.log(`[paymentDigest] ${digestRef.id}: ${items.length} payments recorded, Payment Received alerts are off`);
                 continue;
             }
 
@@ -2120,7 +2151,7 @@ export const paymentDigest = functions
             }).catch((err) => console.error('[paymentDigest] could not record the send:', err));
 
             try {
-                const mail = digestEmail(items, digestRef.id);
+                const mail = digestEmail(items, digestRef.id, nowMs);
                 await sendEmail(mail.subject, mail.html);
             } catch (err) {
                 console.error('[paymentDigest] email failed:', err);

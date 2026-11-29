@@ -2,6 +2,9 @@
 // Pure: no network, no Firestore, no texts.
 import {
     DIGEST_MAX_NAMES,
+    FIRST_PAYMENT_WAIT_MS,
+    NEW_PLAN_MAX_WAIT_MS,
+    textName,
     digestDue,
     digestEmail,
     digestText,
@@ -68,6 +71,18 @@ check('twenty payments list ten names', bigLines.filter((l) => l.startsWith('Cus
 check('the rest are counted', big.includes('+10 more. Full list:'));
 check('the total covers all twenty, not the ten shown', bigLines[0] === 'SLS: 20 plan payments received, $1,190', bigLines[0]);
 check('twenty payments stay under 4 SMS segments', big.length <= 153 * 4, big.length);
+
+// ── edge cases found in review (2026-11-29) ──
+const longName = digestText([{ ...item(1, 9000), customerName: 'Bartholomew Montgomery-Fitzgerald the Third' }], 'a').split('\n')[2];
+check('a long name is cut in the text', longName.length <= 28 + ' $90'.length && longName.endsWith('. $90'), longName);
+check('an empty name still makes a line', textName('   ') === 'No name');
+const DAY = 86_400_000;
+check('today\'s payments show the time', timeRange([{ paidAtMs: at8 }], at8 + 45 * MIN) === '8:00 AM');
+check('an imported old payment shows its day, not a bare time', timeRange([{ paidAtMs: at8 - 18 * DAY }], at8) === 'Paid Nov 12', timeRange([{ paidAtMs: at8 - 18 * DAY }], at8));
+check('old payments across days show both days', timeRange([{ paidAtMs: at8 - 18 * DAY }, { paidAtMs: at8 - 16 * DAY }], at8) === 'Paid Nov 12 to Nov 14');
+check('a renewal just before midnight, texted after it, shows its day', timeRange([{ paidAtMs: at8 + 15.9 * 60 * MIN }], at8 + 16.5 * 60 * MIN) === 'Paid Nov 30');
+check('the payment waits longer than the new-plan alert watches', FIRST_PAYMENT_WAIT_MS > NEW_PLAN_MAX_WAIT_MS);
+check('the new-plan alert watches past the 16 s seen live', NEW_PLAN_MAX_WAIT_MS >= 18_000 && NEW_PLAN_MAX_WAIT_MS <= 30_000);
 
 const mail = digestEmail(twenty, 'xyz');
 check('the email lists every payment', (mail.html.match(/Customer \d+</g) || []).length === 20);

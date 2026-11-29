@@ -22,10 +22,20 @@ export const DIGEST_MAX_NAMES = 10;
 export const DIGEST_MAX_ITEMS = 200;
 /** A digest whose text failed is tried again this many times in total. */
 export const DIGEST_MAX_ATTEMPTS = 3;
-/** The new-plan alert waits this long for the first payment to land. */
-export const NEW_PLAN_WAIT_MS = 6_000;
-/** A first payment waits this long for the new-plan alert to claim it. */
-export const FIRST_PAYMENT_WAIT_MS = 20_000;
+/**
+ * The new-plan alert looks for the first payment every 6 s, up to 24 s. Live
+ * records (2026-11-29): the payment doc lands 0 to 16 s after the plan doc (a
+ * third of them at 14-16 s, when Stripe redelivers an invoice.paid that beat
+ * the plan doc). One look at 6 s would have missed those.
+ */
+export const NEW_PLAN_POLL_MS = 6_000;
+export const NEW_PLAN_MAX_WAIT_MS = 24_000;
+/** A first payment waits this long for the new-plan alert to claim it. Longer than the alert's whole watch. */
+export const FIRST_PAYMENT_WAIT_MS = 30_000;
+/** A digest still 'sending' after this long crashed mid-send: it is sent again. */
+export const DIGEST_STUCK_MINUTES = 15;
+/** A name longer than this is cut in the TEXT (the page and the email keep it whole). */
+export const DIGEST_NAME_MAX = 28;
 
 const SITE = 'https://www.suarezlawnservices.com';
 const TZ = 'America/Los_Angeles';
@@ -102,14 +112,38 @@ function pacificClock(ms: number): { time: string; ampm: string } {
     return m ? { time: m[1], ampm: m[2].toUpperCase() } : { time: s, ampm: '' };
 }
 
-/** "8:02 AM" or "8:00-8:12 AM" or "11:50 AM-12:05 PM", Pacific. */
-export function timeRange(items: { paidAtMs: number }[]): string {
+function pacificDay(ms: number): string {
+    return new Date(ms).toLocaleDateString('en-US', { timeZone: TZ, month: 'short', day: 'numeric' });
+}
+
+/**
+ * "8:02 AM" or "8:00-8:12 AM" or "11:50 AM-12:05 PM", Pacific.
+ *
+ * With `nowMs`: payments that are not all from today say their days instead
+ * ("Paid Nov 12" / "Paid Nov 12 to Nov 14"). That is the office's "Import from
+ * Stripe" button recording old payments; a bare "8:00 AM" would read as today.
+ */
+export function timeRange(items: { paidAtMs: number }[], nowMs?: number): string {
     if (!items.length) return '';
-    const first = pacificClock(Math.min(...items.map((i) => i.paidAtMs)));
-    const last = pacificClock(Math.max(...items.map((i) => i.paidAtMs)));
+    const firstMs = Math.min(...items.map((i) => i.paidAtMs));
+    const lastMs = Math.max(...items.map((i) => i.paidAtMs));
+    if (typeof nowMs === 'number') {
+        const today = pacificDay(nowMs);
+        const a = pacificDay(firstMs);
+        const b = pacificDay(lastMs);
+        if (a !== today || b !== today) return a === b ? `Paid ${a}` : `Paid ${a} to ${b}`;
+    }
+    const first = pacificClock(firstMs);
+    const last = pacificClock(lastMs);
     if (first.time === last.time && first.ampm === last.ampm) return `${first.time} ${first.ampm}`;
     if (first.ampm === last.ampm) return `${first.time}-${last.time} ${last.ampm}`;
     return `${first.time} ${first.ampm}-${last.time} ${last.ampm}`;
+}
+
+/** A long name must not turn one text into five. */
+export function textName(name: string): string {
+    const clean = (name || '').replace(/\s+/g, ' ').trim() || 'No name';
+    return clean.length > DIGEST_NAME_MAX ? `${clean.slice(0, DIGEST_NAME_MAX - 1).trimEnd()}.` : clean;
 }
 
 export function digestUrl(digestId: string): string {
@@ -126,15 +160,15 @@ export function totalCents(items: { amountCents: number }[]): number {
 }
 
 /** The one text for a batch of renewals. */
-export function digestText(items: DigestItem[], digestId: string): string {
+export function digestText(items: DigestItem[], digestId: string, nowMs?: number): string {
     const ordered = orderItems(items);
     const n = ordered.length;
     const lines: string[] = [
         `SLS: ${n} plan payment${n === 1 ? '' : 's'} received, ${shortMoney(totalCents(ordered))}`,
-        timeRange(ordered),
+        timeRange(ordered, nowMs),
     ];
     for (const i of ordered.slice(0, DIGEST_MAX_NAMES)) {
-        lines.push(`${i.customerName || 'No name'} ${shortMoney(i.amountCents)}`);
+        lines.push(`${textName(i.customerName)} ${shortMoney(i.amountCents)}`);
     }
     if (n > DIGEST_MAX_NAMES) lines.push(`+${n - DIGEST_MAX_NAMES} more. Full list:`);
     lines.push(digestUrl(digestId));
@@ -146,7 +180,7 @@ function esc(s: string): string {
 }
 
 /** The one email: every payment, never cut short. */
-export function digestEmail(items: DigestItem[], digestId: string): { subject: string; html: string } {
+export function digestEmail(items: DigestItem[], digestId: string, nowMs?: number): { subject: string; html: string } {
     const ordered = orderItems(items);
     const n = ordered.length;
     const total = shortMoney(totalCents(ordered));
@@ -165,7 +199,7 @@ export function digestEmail(items: DigestItem[], digestId: string): { subject: s
         subject: `${n} plan payment${n === 1 ? '' : 's'} received - ${total}`,
         html: `
             <h2>${n} plan payment${n === 1 ? '' : 's'} received: ${total}</h2>
-            <p>${timeRange(ordered)} Pacific. Renewals only. A new customer's payment still alerts at once.</p>
+            <p>${timeRange(ordered, nowMs)} Pacific. Renewals only. A new customer's payment still alerts at once.</p>
             <table style="width: 100%; border-collapse: collapse;">
             <tr>
                 <th style="${cell} text-align: left;">Customer</th>
