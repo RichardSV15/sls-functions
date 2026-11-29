@@ -15,6 +15,19 @@ import {
     escalationMessage,
     type WatchdogLead,
 } from './lead-watchdog';
+import {
+    DIGEST_MAX_ATTEMPTS,
+    DIGEST_MAX_ITEMS,
+    FIRST_PAYMENT_WAIT_MS,
+    NEW_PLAN_WAIT_MS,
+    digestDue,
+    digestEmail,
+    digestText,
+    orderItems,
+    routePayment,
+    totalCents,
+    type DigestItem,
+} from './payment-digest';
 const PdfPrinter = require('pdfmake');
 
 
@@ -1675,6 +1688,22 @@ export const sendNewSubscriptionNotification = functions
         const referredByCode = data.referredByCode || null;
         const adminLink = `https://www.suarezlawnservices.com/admin/subscriptions/${subId}`;
 
+        // The first payment goes in THIS text (2026-11-29): a new plan that paid
+        // on day one used to text the team twice, "new plan" then "payment
+        // received". Stripe's invoice.paid lands within a second or two of the
+        // plan doc, in either order, so wait a moment and claim what is there.
+        // A payment that lands later is not claimed and texts by itself.
+        let paidTodayCents = 0;
+        if (data.lineRole !== 'additional' && !data.syncedFromStripe) {
+            try {
+                await sleep(NEW_PLAN_WAIT_MS);
+                paidTodayCents = await claimFirstPayments(subId);
+            } catch (err) {
+                console.error('Could not look for the first payment, alert goes without it:', err);
+            }
+        }
+        const paidToday = paidTodayCents > 0 ? formatPrice(paidTodayCents) : null;
+
         const row = (label: string, value: string) => `
             <tr>
                 <td style="padding: 8px; border: 1px solid #ddd;"><strong>${label}:</strong></td>
@@ -1691,6 +1720,7 @@ export const sendNewSubscriptionNotification = functions
             ${row('Address', address)}
             ${row('Plan', formatPlanType(planType))}
             ${row('Price', `${formatPrice(priceInCents)} per visit`)}
+            ${paidToday ? row('Paid today', paidToday) : ''}
             ${row('Service Day', capitalize(serviceDay))}
             ${row('First Visit', firstVisit)}
             ${row('Zone', zoneName)}
@@ -1709,6 +1739,7 @@ export const sendNewSubscriptionNotification = functions
         smsLines.push(`Address: ${address}`);
         smsLines.push(`Plan: ${formatPlanType(planType)}`);
         smsLines.push(`Price: ${formatPrice(priceInCents)} per visit`);
+        if (paidToday) smsLines.push(`Paid today: ${paidToday}`);
         smsLines.push(`Service Day: ${capitalize(serviceDay)}`);
         smsLines.push(`First Visit: ${firstVisit}`);
         smsLines.push(`Zone: ${zoneName}  Dept: ${capitalize(department)}`);
@@ -1765,15 +1796,25 @@ export const sendPaymentReceivedNotification = functions
         // (settings/notifications.paymentReceivedAlertEnabled, surfaced at
         // /admin/notifications). Fail-open: if the doc is missing or unreadable,
         // send anyway — the alert is the safe default.
+        //
+        // `paymentDigestEnabled` (same doc) is the renewal digest's switch. Off
+        // or unreadable = every payment texts by itself, as it always has, and
+        // the digest is only WRITTEN (dry run) so the office can read what it
+        // would have said at /admin/notifications/payments.
+        let digestEnabled = false;
+        let newPlanAlertOn = true;
         try {
             const settingsSnap = await admin.firestore()
                 .collection('settings')
                 .doc('notifications')
                 .get();
-            if (settingsSnap.exists && settingsSnap.data()?.paymentReceivedAlertEnabled === false) {
+            const settings = settingsSnap.exists ? settingsSnap.data() || {} : {};
+            if (settings.paymentReceivedAlertEnabled === false) {
                 console.log('Payment-received team alert disabled via settings, skipping');
                 return null;
             }
+            digestEnabled = settings.paymentDigestEnabled === true;
+            newPlanAlertOn = settings.newSubscriptionAlertEnabled !== false;
         } catch (err) {
             console.error('Could not read notification settings, defaulting to send:', err);
         }
@@ -1792,6 +1833,75 @@ export const sendPaymentReceivedNotification = functions
         const subData = subDoc.data()!;
         const customerName = subData.customerName || 'N/A';
         const amountPaid = paymentData.amountPaid || 0;
+
+        // News texts now; an expected renewal waits for the digest
+        // (payment-digest.ts). Anything that goes wrong here texts now.
+        let route: ReturnType<typeof routePayment> = 'instant';
+        try {
+            const others = await snapshot.ref.parent.get();
+            const priorPaidCount = others.docs.filter(
+                (d) => d.id !== snapshot.id && (d.data().amountPaid || 0) > 0
+            ).length;
+            route = routePayment({
+                amountPaid,
+                billingReason: paymentData.billingReason,
+                wasFailing: paymentData.wasFailing,
+                priorPaidCount,
+            });
+        } catch (err) {
+            console.error('Could not route the payment alert, sending now:', err);
+        }
+
+        if (route === 'digest') {
+            let queued = false;
+            try {
+                await admin.firestore().collection('payment_alert_queue').doc(snapshot.id).create({
+                    subId,
+                    paymentId: snapshot.id,
+                    customerName,
+                    amountCents: amountPaid,
+                    department: subData.department || paymentData.department || null,
+                    paidAtMs: paymentData.paidAt?.toMillis?.() ?? Date.now(),
+                    queuedAt: admin.firestore.FieldValue.serverTimestamp(),
+                    queuedAtMs: Date.now(),
+                    // shadow = this payment ALSO texted by itself (digest off).
+                    shadow: !digestEnabled,
+                    digestId: null,
+                });
+                queued = true;
+            } catch (err: any) {
+                if (err?.code === 6 || err?.code === 'already-exists') {
+                    console.log(`Payment ${snapshot.id} is already queued for the digest`);
+                    return null;
+                }
+                console.error('Could not queue the payment for the digest, sending now:', err);
+            }
+            if (queued && digestEnabled) {
+                console.log(`Payment ${snapshot.id} on ${subId} queued for the renewal digest`);
+                return null;
+            }
+        }
+
+        if (route === 'first_payment' && newPlanAlertOn) {
+            // The new-plan text carries a first payment ("Paid today"). Give it
+            // time to claim this one; text only if it did not.
+            await sleep(FIRST_PAYMENT_WAIT_MS);
+            try {
+                const mine = await admin.firestore().runTransaction(async (tx) => {
+                    const fresh = await tx.get(snapshot.ref);
+                    if (fresh.data()?.teamAlert) return false;
+                    tx.update(snapshot.ref, { teamAlert: 'own_text' });
+                    return true;
+                });
+                if (!mine) {
+                    console.log(`Payment ${snapshot.id} on ${subId} is in the new-plan text, no second text`);
+                    return null;
+                }
+            } catch (err) {
+                console.error('Could not claim the first payment, sending now:', err);
+            }
+        }
+
         const invoiceId = paymentData.stripeInvoiceId || 'N/A';
         const planType = subData.planType || 'N/A';
         const subscriptionStatus = subData.status || 'N/A';
@@ -1852,6 +1962,171 @@ export const sendPaymentReceivedNotification = functions
             console.error('Error sending payment received SMS:', error);
         }
 
+        return null;
+    });
+
+
+function sleep(ms: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Claim every paid, unannounced payment on a brand-new plan for the new-plan
+ * text. Returns the cents claimed. The claim is a transaction on the payment
+ * doc, the same field `sendPaymentReceivedNotification` claims, so exactly one
+ * of the two texts mentions the money.
+ */
+async function claimFirstPayments(subId: string): Promise<number> {
+    const db = admin.firestore();
+    const snap = await db.collection('subscriptions').doc(subId).collection('payments').get();
+    let cents = 0;
+    for (const doc of snap.docs) {
+        if (!((doc.data().amountPaid || 0) > 0)) continue;
+        const claimed = await db.runTransaction(async (tx) => {
+            const fresh = await tx.get(doc.ref);
+            const f = fresh.data() || {};
+            if (f.teamAlert || !((f.amountPaid || 0) > 0)) return 0;
+            tx.update(doc.ref, { teamAlert: 'new_plan_text' });
+            return f.amountPaid as number;
+        });
+        cents += claimed;
+    }
+    return cents;
+}
+
+/** Text each phone by itself so one bad number cannot hide the others' result. */
+async function sendDigestSms(body: string, phones: string[]): Promise<{ sent: string[]; failed: string[]; error: string | null }> {
+    const sent: string[] = [];
+    const failed: string[] = [];
+    let error: string | null = null;
+    for (const phone of phones) {
+        try {
+            await sendSMS(body, { to: [phone] });
+            sent.push(phone);
+        } catch (err: any) {
+            failed.push(phone);
+            error = String(err?.message || err);
+        }
+    }
+    return { sent, failed, error };
+}
+
+/**
+ * Renewal digest — every 10 minutes (Pacific).
+ *
+ * Renewals wait in `payment_alert_queue` (written by
+ * `sendPaymentReceivedNotification`). Once the queue has been quiet for 30
+ * minutes, or its oldest item is 2 hours old, they leave as ONE text + ONE
+ * email, recorded in `payment_digests/{id}` (the page behind the text's link).
+ *
+ * The digest doc is created and every item stamped with its id in ONE
+ * transaction BEFORE the send, so two overlapping runs cannot text a payment
+ * twice. A text that failed is retried for the phones that did not get it.
+ *
+ * `shadow` items already texted by themselves (the digest switch was off):
+ * their digest is written with status 'dry_run' and never sent.
+ */
+export const paymentDigest = functions
+    .runWith({ secrets: allSecrets, timeoutSeconds: 120 })
+    .pubsub.schedule('*/10 * * * *')
+    .timeZone('America/Los_Angeles')
+    .onRun(async () => {
+        const db = admin.firestore();
+        const nowMs = Date.now();
+
+        // 1. A digest whose text did not reach everyone.
+        try {
+            const failedSnap = await db.collection('payment_digests').where('status', '==', 'failed').get();
+            for (const doc of failedSnap.docs) {
+                const d = doc.data();
+                const attempts = d.attempts || 1;
+                const phones: string[] = Array.isArray(d.failedPhones) ? d.failedPhones : [];
+                if (attempts >= DIGEST_MAX_ATTEMPTS || !phones.length || !d.smsBody) {
+                    await doc.ref.update({ status: 'gave_up' });
+                    continue;
+                }
+                const result = await sendDigestSms(d.smsBody, phones);
+                await doc.ref.update({
+                    attempts: attempts + 1,
+                    status: result.failed.length ? 'failed' : 'sent',
+                    failedPhones: result.failed,
+                    ...(result.sent.length ? { sentPhones: admin.firestore.FieldValue.arrayUnion(...result.sent) } : {}),
+                    error: result.error,
+                    ...(result.failed.length ? {} : { sentAt: admin.firestore.FieldValue.serverTimestamp() }),
+                });
+            }
+        } catch (err) {
+            console.error('[paymentDigest] retry pass failed:', err);
+        }
+
+        // 2. What is waiting.
+        const waiting = await db.collection('payment_alert_queue').where('digestId', '==', null).limit(DIGEST_MAX_ITEMS * 2).get();
+        if (waiting.empty) return null;
+
+        for (const shadow of [false, true]) {
+            const docs = waiting.docs.filter((d) => (d.data().shadow === true) === shadow).slice(0, DIGEST_MAX_ITEMS);
+            if (!docs.length) continue;
+            if (!digestDue(docs.map((d) => ({ queuedAtMs: d.data().queuedAtMs || 0 })), nowMs)) continue;
+
+            // 3. Claim: the digest doc and every item's stamp, or nothing.
+            const digestRef = db.collection('payment_digests').doc();
+            const items: DigestItem[] = await db.runTransaction(async (tx) => {
+                const fresh = await tx.getAll(...docs.map((d) => d.ref));
+                const open = fresh.filter((f) => f.exists && f.data()?.digestId === null);
+                if (!open.length) return [];
+                const list: DigestItem[] = orderItems(open.map((f) => {
+                    const x = f.data()!;
+                    return {
+                        subId: String(x.subId || ''),
+                        paymentId: String(x.paymentId || f.id),
+                        customerName: String(x.customerName || 'No name'),
+                        amountCents: Number(x.amountCents) || 0,
+                        department: x.department ? String(x.department) : null,
+                        paidAtMs: Number(x.paidAtMs) || 0,
+                        queuedAtMs: Number(x.queuedAtMs) || 0,
+                    };
+                }));
+                tx.create(digestRef, {
+                    createdAt: admin.firestore.FieldValue.serverTimestamp(),
+                    createdAtMs: nowMs,
+                    status: shadow ? 'dry_run' : 'sending',
+                    count: list.length,
+                    totalCents: totalCents(list),
+                    firstPaidAtMs: Math.min(...list.map((i) => i.paidAtMs)),
+                    lastPaidAtMs: Math.max(...list.map((i) => i.paidAtMs)),
+                    items: list,
+                    smsBody: digestText(list, digestRef.id),
+                    attempts: shadow ? 0 : 1,
+                });
+                for (const f of open) tx.update(f.ref, { digestId: digestRef.id });
+                return list;
+            });
+            if (!items.length) continue;
+
+            const body = digestText(items, digestRef.id);
+            if (shadow) {
+                console.log(`[paymentDigest] DRY-RUN ${digestRef.id}: ${items.length} payments already texted one by one. The digest would say:\n${body}`);
+                continue;
+            }
+
+            // 4. Send. Nothing below may undo the claim.
+            const result = await sendDigestSms(body, recipientPhoneNumbers);
+            await digestRef.update({
+                status: result.failed.length ? 'failed' : 'sent',
+                sentPhones: result.sent,
+                failedPhones: result.failed,
+                error: result.error,
+                ...(result.failed.length ? {} : { sentAt: admin.firestore.FieldValue.serverTimestamp() }),
+            }).catch((err) => console.error('[paymentDigest] could not record the send:', err));
+
+            try {
+                const mail = digestEmail(items, digestRef.id);
+                await sendEmail(mail.subject, mail.html);
+            } catch (err) {
+                console.error('[paymentDigest] email failed:', err);
+            }
+            console.log(`[paymentDigest] ${digestRef.id}: ${items.length} payments, text to ${result.sent.length} phones, ${result.failed.length} failed`);
+        }
         return null;
     });
 
