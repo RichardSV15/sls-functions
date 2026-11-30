@@ -3,6 +3,8 @@
 import {
     DEFAULT_TEAM,
     activePhones,
+    customerReplyText,
+    isAcknowledgment,
     isQuietNow,
     memberName,
     normalizeUsPhone,
@@ -139,6 +141,26 @@ check('request text: no time, email or id line', !/Time:|Email:|\nID:/.test(sms)
 const card = requestSms({ headline: 'SLS: New request', name: 'A B', link: 'https://x/y', cardLines: ['Bonus: owed'], truckLines: [] });
 check('request text: card rows after the link', card.indexOf('https://x/y') < card.indexOf('Card special:') && card.endsWith('Bonus: owed'));
 check('request text: no address line when none', requestSms({ headline: 'H', name: 'A', link: 'L' }) === 'H\nA\nL');
+
+const sanitizeOk = (t: string) => !/[\u{1F000}-\u{1FAFF}]/u.test(prepareSmsBody(t)) && gsm7SegmentCount(prepareSmsBody(t)) === 1;
+// ── A customer's reply: is it only "got it"? ──
+check('ack: a thumbs-up', isAcknowledgment('\u{1F44D}'));
+check('ack: a thumbs-up with a skin tone, a heart, praying hands', ['\u{1F44D}\u{1F3FD}', '❤️', '\u{1F64F}\u{1F64F}'].every(isAcknowledgment));
+check('ack: ok / Ok! / K / thanks / Thank you!! / Got it', ['ok', 'Ok!', 'K', 'thanks', 'Thank you!!', 'Got it.'].every(isAcknowledgment));
+check('ack: two of them together', ['Ok thank you', 'Great, thanks! \u{1F60A}', 'Perfect see you then', 'ok ok gracias'].every(isAcknowledgment));
+check('ack: Spanish', ['Gracias', 'Muchas gracias!', 'Está bien', 'Sí, gracias', 'Perfecto \u{1F44D}'].every(isAcknowledgment));
+check('ack: a Liked or Loved tap on our text', ['Liked “Hi Kathy, this is a reminder from Suarez Lawn Services”', 'Loved “Hi Kathy”', '\u{1F44D} to “Hi Kathy, reminder”'].every(isAcknowledgment));
+check('NOT ack: a question', !isAcknowledgment('Ok, what time?') && !isAcknowledgment('?') && !isAcknowledgment('¿A qué hora'));
+check('NOT ack: a thumbs-down, an angry face, a question-mark emoji', ['\u{1F44E}', '\u{1F621}', '❓', 'ok \u{1F44E}'].every((t) => !isAcknowledgment(t)));
+check('NOT ack: a Disliked or Questioned tap', !isAcknowledgment('Disliked “Hi Kathy”') && !isAcknowledgment('Questioned “Hi Kathy”'));
+check('NOT ack: any other word', ['ok but please skip the back yard', 'no', 'No thanks', 'cancel', 'Thanks, the gate code is 1234', 'STOP', 'call me', 'ok tomorrow is bad'].every((t) => !isAcknowledgment(t)));
+check('NOT ack: empty, or long', !isAcknowledgment('') && !isAcknowledgment('thanks '.repeat(20)));
+check('reply text: name, number, department, words; emoji gone', customerReplyText({ name: 'Kathy Lee', phone: '+15597792803', department: 'daniel', body: 'Please skip tomorrow \u{1F64F}' }) === 'Customer reply from Kathy Lee (+15597792803) [Daniel]: Please skip tomorrow');
+check('reply text: no name is the bare number', customerReplyText({ phone: '+15597792803', body: 'hello' }) === 'Customer reply from +15597792803: hello');
+check('reply text: an emoji-only reply is said in words', customerReplyText({ phone: '+15597792803', body: '\u{1F44E}' }) === 'Customer reply from +15597792803: an emoji that may need a look (thumbs down)');
+check('reply text: photos only', customerReplyText({ name: 'Kathy', phone: '+1', body: '', mediaCount: 2 }) === 'Customer Kathy (+1) sent 2 attachments');
+check('reply text: crew are named as crew', customerReplyText({ name: 'Luis', phone: '+1', crew: true, body: 'running late' }).startsWith('Crew reply from Luis'));
+check('reply text: stays plain', sanitizeOk(customerReplyText({ name: 'José', phone: '+1', body: 'mañana \u{1F600} ok' })));
 
 console.log(`${passed} passed, ${failed} failed`);
 if (failed) process.exit(1);

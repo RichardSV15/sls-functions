@@ -34,6 +34,8 @@ import {
     DEFAULT_TEAM,
     QUEUE_MAX_ATTEMPTS,
     activePhones,
+    customerReplyText,
+    isAcknowledgment,
     isQuietNow,
     memberName,
     plainRequestSummary,
@@ -2418,6 +2420,68 @@ export const handleIncomingSms = functions
                     console.error('customer subscription lookup failed:', e);
                 }
 
+                // Not a plan customer: the person may be on the reminder list
+                // (a customer or a crew member the office texts on a schedule)
+                // or have sent a request. Until 2026-11-29 only plans were
+                // searched, so a reminder customer's reply showed a bare number.
+                let crew = false;
+                if (!matchedName) {
+                    try {
+                        const e164 = toE164(fromNumber) || fromNumber;
+                        const sched = await admin.firestore().collection('scheduled_sms')
+                            .where('recipientPhone', '==', e164).limit(5).get();
+                        sched.forEach((doc) => {
+                            const d = doc.data();
+                            if (matchedName) return;
+                            matchedName = String(d.recipientName || '');
+                            dept = String(d.department || '');
+                            crew = d.recipientType === 'employee';
+                        });
+                    } catch (e) {
+                        console.error('reminder-list lookup failed:', e);
+                    }
+                }
+                if (!matchedName) {
+                    try {
+                        const reqs = await admin.firestore().collection('serviceRequests')
+                            .orderBy('timestamp', 'desc').limit(400).select('phoneNumber', 'fullName', 'department').get();
+                        const hit = reqs.docs.find((doc) => last10(String(doc.data().phoneNumber || '')) === fromLast10);
+                        if (hit) {
+                            matchedName = String(hit.data().fullName || '');
+                            dept = dept || String(hit.data().department || '');
+                        }
+                    } catch (e) {
+                        console.error('request lookup failed:', e);
+                    }
+                }
+
+                // "Got it" (a thumbs-up, ok, thanks, gracias, a Liked tap):
+                // nobody acts on it. No team text, no automatic answer. Kept
+                // in `customer_inbound` so the office can still find it.
+                const ack = mediaUrls.length === 0 && isAcknowledgment(messageBody);
+                const logInbound = (kind: string, forwardedTo: number) =>
+                    admin.firestore().collection('customer_inbound')
+                        .doc(String(params.MessageSid || params.SmsSid || `${fromLast10}_${Date.now()}`))
+                        .set({
+                            from: fromNumber,
+                            name: matchedName || null,
+                            department: dept || null,
+                            crew,
+                            kind,
+                            body: messageBody.slice(0, 600),
+                            mediaCount: mediaUrls.length,
+                            forwardedTo,
+                            atMs: Date.now(),
+                            createdAt: admin.firestore.FieldValue.serverTimestamp(),
+                        })
+                        .catch((e) => console.error('customer_inbound write failed:', e));
+                if (ack) {
+                    console.log(`Acknowledgment from ${fromNumber} (${matchedName || 'no name'}): nothing sent`);
+                    await logInbound('acknowledgment', 0);
+                    respondTwiml();
+                    return;
+                }
+
                 let monitoredPhone = '';
                 if (dept) {
                     try {
@@ -2430,30 +2494,50 @@ export const handleIncomingSms = functions
                 }
 
                 // Forward the reply so a human actually sees it.
+                let forwardedTo = 0;
                 if (messageBody || mediaUrls.length > 0) {
-                    const who = matchedName ? `${matchedName} (${fromNumber})` : fromNumber;
-                    const tag = dept ? ` [${capitalize(dept)}]` : '';
-                    const mediaNote = mediaUrls.length > 0 ? ` (+${mediaUrls.length} attachment(s))` : '';
-                    const fwd = messageBody
-                        ? `📩 Customer reply from ${who}${tag}: ${messageBody}${mediaNote}`
-                        : `📩 Customer ${who}${tag} sent ${mediaUrls.length} attachment(s)`;
+                    const fwd = customerReplyText({
+                        name: matchedName,
+                        phone: fromNumber,
+                        department: dept,
+                        crew,
+                        body: messageBody,
+                        mediaCount: mediaUrls.length,
+                    });
                     const target = toE164(monitoredPhone);
                     const targets = target ? [target] : activePhones(team);
                     try {
-                        const client = twilio(twilioSid.value().trim(), authToken);
-                        await Promise.allSettled(targets.map((to) =>
-                            client.messages.create({ body: fwd, from: twilioNumber, to })
-                        ));
+                        // The one team sender: plain text, delivery tracked.
+                        forwardedTo = (await sendSMS(fwd, { to: targets })).length;
                         console.log(`Forwarded customer reply to ${targets.join(', ')}`);
                     } catch (e) {
                         console.error('customer reply forward failed:', e);
                     }
                 }
+                await logInbound('reply', forwardedTo);
 
-                // Auto-reply once, pointing them to a monitored number.
+                // The automatic answer goes ONCE per person per Pacific day.
+                // (The comment here always said "once"; nothing enforced it,
+                // so a customer got it after every reply.) The claim is a
+                // create(): a second reply the same day finds the doc and
+                // gets nothing. If the claim cannot be checked, answer: a
+                // customer told twice beats a customer told nothing.
+                const ymd = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Los_Angeles' }).format(new Date());
+                let answer = true;
+                try {
+                    await admin.firestore().collection('customer_autoreply').doc(`${fromLast10}_${ymd}`)
+                        .create({ from: fromNumber, atMs: Date.now() });
+                } catch (e: any) {
+                    if (e?.code === 6 || /ALREADY_EXISTS/i.test(String(e?.message || ''))) answer = false;
+                    else console.error('auto-reply claim failed, answering anyway:', e);
+                }
+                if (!answer) {
+                    respondTwiml();
+                    return;
+                }
                 const callNumber = monitoredPhone || '(559) 809-1230';
                 const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-                const reply = `Thanks for reaching out to Suarez Lawn Services! This number isn't monitored for replies — please call or text us directly at ${callNumber} and we'll get right back to you.`;
+                const reply = `Thanks for reaching out to Suarez Lawn Services! This number isn't monitored for replies - please call or text us directly at ${callNumber} and we'll get right back to you.`;
                 res.status(200).type('text/xml').send(`<Response><Message>${esc(reply)}</Message></Response>`);
                 return;
             }
