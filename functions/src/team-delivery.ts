@@ -232,9 +232,10 @@ export function reactionRelayText(senderName: string, body: string): string | nu
 // ── A customer's reply to our line ──
 
 /** Pictographs, variation selectors, joiners and skin tones. Written as ranges: the functions build targets ES2017 (no \p{…}). */
-const EMOJI = /[\u{1F000}-\u{1FAFF}\u{2190}-\u{2BFF}\u{2600}-\u{27BF}\u{FE0F}\u{200D}\u{3030}\u{303D}\u{3297}\u{3299}\u{E0020}-\u{E007F}]/gu;
+// Built with RegExp(): the website type-check targets ES5 and refuses a /u literal (its production build failed on one, 2026-11-29).
+const EMOJI = new RegExp('[\\u{1F000}-\\u{1FAFF}\\u{2190}-\\u{2BFF}\\u{2600}-\\u{27BF}\\u{FE0F}\\u{200D}\\u{3030}\\u{303D}\\u{3297}\\u{3299}\\u{E0020}-\\u{E007F}]', 'gu');
 /** An emoji that is NOT "got it": the office must see these. */
-const NEEDS_A_LOOK = /[\u{1F44E}\u{1F620}\u{1F621}\u{1F92C}\u{1F624}\u{1F622}\u{1F62D}\u{1F61E}\u{1F614}\u{2753}\u{2754}\u{2757}\u{1F914}\u{1F6AB}\u{26D4}\u{274C}\u{1F198}]/u;
+const NEEDS_A_LOOK = new RegExp('[\\u{1F44E}\\u{1F620}\\u{1F621}\\u{1F92C}\\u{1F624}\\u{1F622}\\u{1F62D}\\u{1F61E}\\u{1F614}\\u{2753}\\u{2754}\\u{2757}\\u{1F914}\\u{1F6AB}\\u{26D4}\\u{274C}\\u{1F198}]', 'u');
 
 /** Longest first: "thank you so much" must go before "thank you". */
 const ACK_PHRASES = [
@@ -288,7 +289,7 @@ export function customerReplyText(r: { name?: string; phone: string; department?
     const media = r.mediaCount ? ` (+${r.mediaCount} attachment${r.mediaCount === 1 ? '' : 's'})` : '';
     const words = String(r.body || '').replace(EMOJI, ' ').replace(/\s+/g, ' ').trim();
     if (!r.body.trim()) return `${kind} ${who}${tag} sent ${r.mediaCount || 0} attachment${r.mediaCount === 1 ? '' : 's'}`;
-    if (!words) return `${kind} reply from ${who}${tag}: an emoji that may need a look${/\u{1F44E}/u.test(r.body) ? ' (thumbs down)' : ''}${media}`;
+    if (!words) return `${kind} reply from ${who}${tag}: an emoji that may need a look${r.body.indexOf('👎') >= 0 ? ' (thumbs down)' : ''}${media}`;
     return `${kind} reply from ${who}${tag}: ${clip(words, 300)}${media}`;
 }
 
