@@ -15,6 +15,7 @@ import {
     reactionRelayText,
     readRoster,
     requestSms,
+    withLinkInside,
     shortAddress,
     validateRosterSave,
 } from '../src/team-delivery';
@@ -140,7 +141,15 @@ check('request text: link kept whole', sms.includes('/service-request/bD2R0bf0Rv
 check('request text: no time, email or id line', !/Time:|Email:|\nID:/.test(sms));
 const card = requestSms({ headline: 'SLS: New request', name: 'A B', link: 'https://x/y', cardLines: ['Bonus: owed'], truckLines: [] });
 check('request text: card rows after the link', card.indexOf('https://x/y') < card.indexOf('Card special:') && card.endsWith('Bonus: owed'));
-check('request text: no address line when none', requestSms({ headline: 'H', name: 'A', link: 'L' }) === 'H\nA\nL');
+check('request text: no address line when none, and the link is never last', requestSms({ headline: 'H', name: 'A', link: 'L' }) === 'H\nL\nA');
+// iPhone splits a link that ENDS a text into its own bubble (Richard, 2026-12-09).
+check('request text: the link is never the last line', !sms.endsWith('bD2R0bf0RvWwCMj7y4ZP') && !card.endsWith('https://x/y'));
+check('request text: the link comes right after who and where', sms.split('\n')[3] === 'https://www.suarezlawnservices.com/service-request/bD2R0bf0RvWwCMj7y4ZP');
+const named = requestSms({ headline: 'SLS: New request', name: 'Michelle', link: 'https://x/y', cardLines: ['Card special: neighbors', 'Bonus: owed'] });
+check('request text: no second "Card special:" over rows that name themselves', named.split('\n').filter((l) => /^Card special/.test(l)).length === 1, named);
+check('withLinkInside: after the given lines', withLinkInside(['a', 'b', 'c'], 'L', 2).join(',') === 'a,b,L,c');
+check('withLinkInside: never last', withLinkInside(['a', 'b'], 'L', 5).join(',') === 'a,L,b');
+check('withLinkInside: never first', withLinkInside(['a', 'b'], 'L', 0).join(',') === 'a,L,b');
 
 const sanitizeOk = (t: string) => !/[\u{1F000}-\u{1FAFF}]/u.test(prepareSmsBody(t)) && gsm7SegmentCount(prepareSmsBody(t)) === 1;
 // ── A customer's reply: is it only "got it"? ──

@@ -57,9 +57,10 @@ const item = (n: number, cents: number): DigestItem => ({
 const three = digestText([item(1, 4500), item(2, 9000), item(3, 6000)], 'abc');
 const threeLines = three.split('\n');
 check('headline has the count and the total', threeLines[0] === 'SLS: 3 plan payments received, $195', threeLines[0]);
-check('largest payment is listed first', threeLines[2] === 'Customer 2 $90', threeLines[2]);
+check('largest payment is listed first', threeLines[3] === 'Customer 2 $90', threeLines[3]);
 check('three names, no "more" line', !three.includes('more'));
-check('the link is the last line', threeLines[threeLines.length - 1] === 'https://www.suarezlawnservices.com/admin/notifications/payments?d=abc');
+// A link that ENDS a text is its own iPhone bubble (Richard, 2026-12-09): it sits under the headline.
+check('the link is under the headline, not the last line', threeLines[2] === 'https://www.suarezlawnservices.com/admin/notifications/payments?d=abc' && !threeLines[threeLines.length - 1].startsWith('https://'));
 
 const one = digestText([item(1, 4500)], 'abc');
 check('one payment is singular', one.startsWith('SLS: 1 plan payment received, $45'));
@@ -68,12 +69,12 @@ const twenty = Array.from({ length: 20 }, (_, i) => item(i + 1, 5000 + i * 100))
 const big = digestText(twenty, 'xyz');
 const bigLines = big.split('\n');
 check('twenty payments list ten names', bigLines.filter((l) => l.startsWith('Customer ')).length === DIGEST_MAX_NAMES);
-check('the rest are counted', big.includes('+10 more. Full list:'));
+check('the rest are counted', big.includes('+10 more (full list at the link)'));
 check('the total covers all twenty, not the ten shown', bigLines[0] === 'SLS: 20 plan payments received, $1,190', bigLines[0]);
 check('twenty payments stay under 4 SMS segments', big.length <= 153 * 4, big.length);
 
 // ── edge cases found in review (2026-11-29) ──
-const longName = digestText([{ ...item(1, 9000), customerName: 'Bartholomew Montgomery-Fitzgerald the Third' }], 'a').split('\n')[2];
+const longName = digestText([{ ...item(1, 9000), customerName: 'Bartholomew Montgomery-Fitzgerald the Third' }], 'a').split('\n')[3];
 check('a long name is cut in the text', longName.length <= 28 + ' $90'.length && longName.endsWith('. $90'), longName);
 check('an empty name still makes a line', textName('   ') === 'No name');
 const DAY = 86_400_000;

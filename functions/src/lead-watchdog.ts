@@ -170,10 +170,11 @@ export function escalationMessage(lead: WatchdogLead, businessMinutes: number): 
         : 'unknown time';
     const type = String(lead.serviceType || 'request');
     const source = lead.source === 'office_line' ? ' (office line)' : '';
+    // The link in the middle: a link that ENDS a text is its own iPhone bubble.
     return [
         `SLS: lead waiting ${formatMinutes(businessMinutes)} (business hours) with no reply.`,
         `${String(lead.fullName || 'No name')} - ${fmtPhone(lead.phoneNumber)}`,
-        `${type}${source}, came in ${created}`,
         `${SITE}/service-request/${lead.id}`,
+        `${type}${source}, came in ${created}`,
     ].join('\n');
 }

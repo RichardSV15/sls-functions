@@ -167,11 +167,12 @@ export function digestText(items: DigestItem[], digestId: string, nowMs?: number
         `SLS: ${n} plan payment${n === 1 ? '' : 's'} received, ${shortMoney(totalCents(ordered))}`,
         timeRange(ordered, nowMs),
     ];
+    // The link under the headline, never last: a link that ENDS a text is its own iPhone bubble (2026-12-09).
+    lines.push(digestUrl(digestId));
     for (const i of ordered.slice(0, DIGEST_MAX_NAMES)) {
         lines.push(`${textName(i.customerName)} ${shortMoney(i.amountCents)}`);
     }
-    if (n > DIGEST_MAX_NAMES) lines.push(`+${n - DIGEST_MAX_NAMES} more. Full list:`);
-    lines.push(digestUrl(digestId));
+    if (n > DIGEST_MAX_NAMES) lines.push(`+${n - DIGEST_MAX_NAMES} more (full list at the link)`);
     return lines.join('\n');
 }
 

@@ -343,10 +343,22 @@ export function plainRequestSummary(r: {
 }
 
 /**
- * The team text for a new request. Order: who, where, what, the link. The time
+ * Put a link INSIDE a text, never at its end (Richard, 2026-12-09). iPhone
+ * shows a link that ends a message as its own preview bubble, so one alert read
+ * as two. The link goes after the first `after` lines; when nothing would
+ * follow it, it moves up one line. Every team text with a link uses this.
+ */
+export function withLinkInside(lines: string[], link: string, after: number): string[] {
+    const at = Math.max(1, Math.min(after, lines.length - 1));
+    return [...lines.slice(0, at), link, ...lines.slice(at)];
+}
+
+/**
+ * The team text for a new request. Order: who, where, the link, what. The time
  * (the text arrives at that time), the email and the id (both behind the link)
  * are gone: they made every alert 4 segments. Card-special and truck rows stay
- * whole, because each one changes what the crew does.
+ * whole, because each one changes what the crew does. The link sits after the
+ * address, never last (`withLinkInside`).
  */
 export function requestSms(r: {
     headline: string;
@@ -364,10 +376,11 @@ export function requestSms(r: {
     const lines: string[] = [r.headline, who];
     const where = shortAddress(r.address);
     if (where) lines.push(clip(where, 50));
+    const head = lines.length;
     if (r.summary) lines.push(clip(r.summary, REQUEST_SUMMARY_MAX));
-    // The link is before the special rows so a carrier cut can never take it.
-    lines.push(r.link);
-    if (r.cardLines?.length) lines.push('Card special:', ...r.cardLines);
+    // The rows name themselves ("Card special: neighbors"): no second "Card special:" over them.
+    if (r.cardLines?.length) lines.push(...(/^card special\b/i.test(r.cardLines[0]) ? [] : ['Card special:']), ...r.cardLines);
     if (r.truckLines?.length) lines.push('Truck scan:', ...r.truckLines);
-    return lines.join('\n');
+    // The link right after who and where: early, so a carrier cut never takes it, and never last.
+    return withLinkInside(lines, r.link, head).join('\n');
 }

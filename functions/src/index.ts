@@ -44,6 +44,7 @@ import {
     reactionRelayText,
     readRoster,
     requestSms,
+    withLinkInside,
     type TeamMember,
 } from './team-delivery';
 const PdfPrinter = require('pdfmake');
@@ -138,6 +139,33 @@ function formatPlanType(planType: string): string {
         'back_monthly': 'Back Yard Only - Every 4 Weeks',
     };
     return labels[planType] || planType;
+}
+
+/**
+ * The office link a plan was paid on, read only when the plan doc is missing
+ * its plan type or address (2026-12-09: a plan text said "Plan: N/A" while the
+ * link said "Front & Back Yard Lawn Care Service, Every 4 Weeks"). null when
+ * there is no link or nothing is missing. Never throws.
+ */
+async function planLinkFacts(data: FirebaseFirestore.DocumentData): Promise<{ serviceName: string; frequencyLabel: string; address: string } | null> {
+    const id = typeof data.customLinkId === 'string' ? data.customLinkId.trim() : '';
+    if (!id || (data.planType && data.address)) return null;
+    try {
+        const l = (await admin.firestore().collection('custom_links').doc(id).get()).data() || {};
+        const s = (v: unknown) => (typeof v === 'string' ? v.trim() : '');
+        return { serviceName: s(l.serviceName), frequencyLabel: s(l.frequencyLabel), address: s(l.address) };
+    } catch (err) {
+        console.error(`Could not read link ${id} for the plan text:`, err);
+        return null;
+    }
+}
+
+/** "Front + Back Yard - Every 4 Weeks", else the link's own words, else NOT SET. Never "N/A". */
+function planWords(planType: unknown, link: { serviceName: string; frequencyLabel: string } | null): string {
+    const type = typeof planType === 'string' ? planType.trim() : '';
+    if (type && type !== 'N/A') return formatPlanType(type);
+    const fromLink = [link?.serviceName, link?.frequencyLabel?.toLowerCase()].filter(Boolean).join(', ');
+    return fromLink || 'NOT SET (check the plan)';
 }
 
 /** Format cents to dollar string */
@@ -1655,12 +1683,14 @@ export const sendNewSubscriptionNotification = functions
         const customerName = data.customerName || 'N/A';
         const customerPhone = data.customerPhone || 'N/A';
         const customerEmail = data.customerEmail || 'N/A';
-        const address = data.address || 'N/A';
-        const planType = data.planType || 'N/A';
+        // A plan doc with no plan type or address: the office link it was paid on says what it is.
+        const linkFacts = await planLinkFacts(data);
+        const address = data.address || linkFacts?.address || 'MISSING (add it to the plan)';
+        const plan = planWords(data.planType, linkFacts);
         const priceInCents = data.priceInCents || 0;
         const serviceDay = data.serviceDay || 'N/A';
         const firstVisit = formatServiceDate(data.nextServiceDate || '');
-        const zoneName = data.zoneName || 'N/A';
+        const zoneName = data.zoneName || '';
         const department = data.department || 'N/A';
         const referredByCode = data.referredByCode || null;
         const adminLink = `https://www.suarezlawnservices.com/admin/subscriptions/${subId}`;
@@ -1697,12 +1727,12 @@ export const sendNewSubscriptionNotification = functions
             ${row('Phone', customerPhone)}
             ${row('Email', customerEmail)}
             ${row('Address', address)}
-            ${row('Plan', formatPlanType(planType))}
+            ${row('Plan', plan)}
             ${row('Price', `${formatPrice(priceInCents)} per visit`)}
             ${paidToday ? row('Paid today', paidToday) : ''}
             ${row('Service Day', capitalize(serviceDay))}
             ${row('First Visit', firstVisit)}
-            ${row('Zone', zoneName)}
+            ${row('Zone', zoneName || 'none')}
             ${row('Department', capitalize(department))}
             ${referredByCode ? row('Referred By', referredByCode) : ''}
             </table>
@@ -1716,15 +1746,15 @@ export const sendNewSubscriptionNotification = functions
         smsLines.push(`Customer: ${customerName}`);
         smsLines.push(`Phone: ${customerPhone}`);
         smsLines.push(`Address: ${address}`);
-        smsLines.push(`Plan: ${formatPlanType(planType)}`);
+        smsLines.push(`Plan: ${plan}`);
         smsLines.push(`Price: ${formatPrice(priceInCents)} per visit`);
         if (paidToday) smsLines.push(`Paid today: ${paidToday}`);
         smsLines.push(`Service Day: ${capitalize(serviceDay)}`);
         smsLines.push(`First Visit: ${firstVisit}`);
-        smsLines.push(`Zone: ${zoneName}  Dept: ${capitalize(department)}`);
+        smsLines.push(zoneName ? `Zone: ${zoneName}  Dept: ${capitalize(department)}` : `Dept: ${capitalize(department)}`);
         if (referredByCode) smsLines.push(`Referred by: ${referredByCode}`);
-        smsLines.push(adminLink);
-        const smsBody = smsLines.join('\n');
+        // The link after the customer and phone: a link that ENDS a text is its own iPhone bubble.
+        const smsBody = withLinkInside(smsLines, adminLink, 4).join('\n');
 
         try {
             await sendEmail(`${headline} - ${customerName}`, emailHtml);
@@ -1916,16 +1946,16 @@ export const sendPaymentReceivedNotification = functions
         `;
 
         // SMS
-        const smsBody = [
+        // The link after the customer and amount, never last (one iPhone bubble).
+        const smsBody = withLinkInside([
             'SLS: Payment received!',
             '',
             `Customer: ${customerName}`,
             `Amount: ${formatPrice(amountPaid)}`,
-            `Plan: ${formatPlanType(planType)}`,
+            `Plan: ${planWords(subData.planType, await planLinkFacts(subData))}`,
             `Invoice: ${invoiceId}`,
             `Status: ${subscriptionStatus}`,
-            adminLink,
-        ].join('\n');
+        ], adminLink, 4).join('\n');
 
         try {
             await sendEmail(`Payment Received - ${customerName}`, emailHtml);
@@ -2282,15 +2312,15 @@ async function notifyCancellation(
         <p><a href="${adminLink}">View in Admin Panel</a></p>
     `;
 
-    const smsBody = [
+    // The link after the customer, never last (one iPhone bubble).
+    const smsBody = withLinkInside([
         'SLS: Subscription CANCELED',
         '',
         `Customer: ${customerName}`,
-        `Plan: ${formatPlanType(planType)}`,
+        `Plan: ${planWords(data.planType, await planLinkFacts(data))}`,
         `Price: ${formatPrice(priceInCents)}`,
         `Canceled: ${canceledAt}`,
-        adminLink,
-    ].join('\n');
+    ], adminLink, 3).join('\n');
 
     try {
         await sendEmail(`Subscription Canceled - ${customerName}`, emailHtml);
