@@ -1105,6 +1105,44 @@ export const scheduledSmsRelay = functions
 
 
 /**
+ * Heartbeat for the welcome texts of special bookings (door card, truck page).
+ *
+ * Richard, 2026-12-10: the booking text waits about 10 minutes, so it lands
+ * after the card step and can check off what the customer already did. The
+ * website schedules it at sign-up; this pings GET /api/cron/welcome-texts every
+ * 5 minutes (Vercel Hobby crons run once a day), so a text goes out 10–15
+ * minutes after the sign-up. All send logic stays in the website
+ * (lib/specials/welcome-text.ts); its own on/off switches still apply.
+ */
+const WELCOME_TEXTS_ENDPOINT = 'https://www.suarezlawnservices.com/api/cron/welcome-texts';
+export const welcomeTextRelay = functions
+    .runWith({ secrets: [cronSecret], timeoutSeconds: 120 })
+    .pubsub.schedule('*/5 * * * *')
+    .timeZone('America/Los_Angeles')
+    .onRun(async () => {
+        const secret = cronSecret.value().trim();
+        if (!secret) {
+            console.error('[welcomeTextRelay] CRON_SECRET is empty — skipping run');
+            return null;
+        }
+        try {
+            const res = await fetch(WELCOME_TEXTS_ENDPOINT, {
+                method: 'GET',
+                headers: { authorization: `Bearer ${secret}` },
+            });
+            const bodyText = await res.text();
+            if (!res.ok) {
+                console.error(`[welcomeTextRelay] endpoint returned ${res.status}: ${bodyText.slice(0, 500)}`);
+            } else {
+                console.log(`[welcomeTextRelay] ok: ${bodyText.slice(0, 500)}`);
+            }
+        } catch (error: any) {
+            console.error('[welcomeTextRelay] request failed:', error?.message || error);
+        }
+        return null;
+    });
+
+/**
  * Lead response watchdog — every 15 minutes (Pacific).
  *
  * A live, non-spam request created in the last 48 h that has waited more than
