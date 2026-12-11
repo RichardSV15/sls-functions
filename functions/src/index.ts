@@ -316,7 +316,14 @@ function neighborOfferDetails(
     // the customer tapped.
     const stamped = d.neighborOffer;
     if (stamped && stamped.bonusId) {
-        const label = String(stamped.bonusLabel || stamped.bonusId).replace(/\*\*/g, '');
+        // A label can already name its visit ("… — on your second visit"); the
+        // row adds "on visit N" itself, so drop the label's own words first
+        // (it read "on your second visit on visit 2", 2026-12-10). Same rule
+        // as `bonusLabelWithoutVisit` in the website's lib/specials/confirmation.ts.
+        const label = String(stamped.bonusLabel || stamped.bonusId)
+            .replace(/\*\*/g, '')
+            .replace(/\s*[—–-]?\s*(on (your|the) (1st|2nd|first|second) visit|en su (primera|segunda) visita)\s*\.?\s*$/i, '')
+            .trim();
         const visit = stamped.bonusVisit ? ` on visit ${stamped.bonusVisit}` : '';
         add(
             'Bonus',
