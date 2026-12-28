@@ -2283,6 +2283,27 @@ async function notifyPaymentFailed(
     const amountCents = typeof data.lastFailedAmountCents === 'number' && data.lastFailedAmountCents > 0
         ? data.lastFailedAmountCents
         : priceInCents;
+    // Why the card failed and what to do. The website's webhook reads Stripe's
+    // reason and writes it as `lastFailure` in the SAME update that sets
+    // payment_failed (website: lib/stripe/payment-failure.ts). The plain words
+    // are worked out there (lib/stripe/decline-reasons.ts): this repo keeps no
+    // copy of the table. Absent when Stripe could not be read.
+    const failure = data.lastFailure && typeof data.lastFailure === 'object' ? data.lastFailure : null;
+    const esc = (v: unknown) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const failurePlain = failure && typeof failure.plain === 'string' ? failure.plain : '';
+    const failureAction = failure && typeof failure.actionLabel === 'string' ? failure.actionLabel : '';
+    const failureCode = failure ? (failure.declineCode || failure.code || '') : '';
+    const failureRows = failurePlain
+        ? `
+        <tr>
+            <td style="padding: 8px; border: 1px solid #ddd;"><strong>Why it failed:</strong></td>
+            <td style="padding: 8px; border: 1px solid #ddd;">${esc(failurePlain)}${failureCode ? ` <span style="color:#777;">(${esc(failureCode)})</span>` : ''}</td>
+        </tr>
+        <tr>
+            <td style="padding: 8px; border: 1px solid #ddd;"><strong>What to do:</strong></td>
+            <td style="padding: 8px; border: 1px solid #ddd;">${esc(failureAction)}${failure.tellCustomer === false ? '<br><strong style="color:#d32f2f;">Do not tell the customer this reason. Say their bank declined the charge.</strong>' : ''}</td>
+        </tr>`
+        : '';
 
     const emailHtml = `
         <h2 style="color: #d32f2f;">Payment Failed</h2>
@@ -2307,7 +2328,7 @@ async function notifyPaymentFailed(
         <tr>
             <td style="padding: 8px; border: 1px solid #ddd;"><strong>Amount:</strong></td>
             <td style="padding: 8px; border: 1px solid #ddd;">${formatPrice(amountCents)}</td>
-        </tr>
+        </tr>${failureRows}
         </table>
         ${fixLink ? `<p><strong>Send the customer this link to update their card and retry:</strong><br><a href="${fixLink}">${fixLink}</a></p>` : ''}
         <p><a href="${adminLink}">View in Admin Panel</a></p>
