@@ -1992,15 +1992,25 @@ export const sendPaymentReceivedNotification = functions
 
         // SMS
         // The link after the customer and amount, never last (one iPhone bubble).
+        // How a failing payment got fixed, when the customer did it on the fix
+        // link (the website webhook writes `fixedVia` on the payment doc).
+        // "Did they try the same card, or switch cards?" ASCII only.
+        const fixedHow =
+            paymentData.fixedVia === 'retry'
+                ? 'How: The customer tried the same card again on the link'
+                : paymentData.fixedVia === 'new_card'
+                    ? 'How: The customer entered a different card on the link'
+                    : null;
         const smsBody = withLinkInside([
             'SLS: Payment received!',
             '',
             `Customer: ${customerName}`,
             `Amount: ${formatPrice(amountPaid)}`,
+            ...(fixedHow ? [fixedHow] : []),
             `Plan: ${planWords(subData.planType, await planLinkFacts(subData))}`,
             `Invoice: ${invoiceId}`,
             `Status: ${subscriptionStatus}`,
-        ], adminLink, 4).join('\n');
+        ], adminLink, fixedHow ? 5 : 4).join('\n');
 
         try {
             await sendEmail(`Payment Received - ${customerName}`, emailHtml);
