@@ -2303,6 +2303,16 @@ async function notifyPaymentFailed(
     const failurePlain = failure && typeof failure.plain === 'string' ? failure.plain : '';
     const failureAction = failure && typeof failure.actionLabel === 'string' ? failure.actionLabel : '';
     const failureCode = failure ? (failure.declineCode || failure.code || '') : '';
+    // The website stores a "Wait..." label for a first failure of a good card
+    // that Stripe will retry by itself (website: waitForStripe). Then this is a
+    // notice, not a job: no "follow up", no customer link.
+    const waiting = /^Wait\b/.test(failureAction);
+    const nextTryUnix = failure && typeof failure.nextAttemptAt === 'number' ? failure.nextAttemptAt : 0;
+    const nextTryLabel = waiting && nextTryUnix > 0
+        ? new Date(nextTryUnix * 1000).toLocaleString('en-US', {
+            timeZone: 'America/Los_Angeles', weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit',
+        })
+        : '';
     const failureRows = failurePlain
         ? `
         <tr>
@@ -2316,8 +2326,11 @@ async function notifyPaymentFailed(
         : '';
 
     const emailHtml = `
-        <h2 style="color: #d32f2f;">Payment Failed</h2>
-        <p style="color: #d32f2f;">A subscription payment has failed. Please follow up with the customer:</p>
+        ${waiting
+            ? `<h2 style="color: #b45309;">Payment did not go through. The system will retry</h2>
+        <p style="color: #b45309;"><strong>No action yet.</strong> The system (Stripe) tries the card again${nextTryLabel ? ` ${esc(nextTryLabel)} (about)` : ' by itself'}. Do not contact the customer yet. The customer was not emailed. The team gets a text if that try fails too.</p>`
+            : `<h2 style="color: #d32f2f;">Payment Failed</h2>
+        <p style="color: #d32f2f;">A subscription payment has failed. Please follow up with the customer:</p>`}
         <table style="width: 100%; border-collapse: collapse;">
         <tr>
             <td style="padding: 8px; border: 1px solid #ddd;"><strong>Customer:</strong></td>
@@ -2340,12 +2353,12 @@ async function notifyPaymentFailed(
             <td style="padding: 8px; border: 1px solid #ddd;">${formatPrice(amountCents)}</td>
         </tr>${failureRows}
         </table>
-        ${fixLink ? `<p><strong>Send the customer this link to update their card and retry:</strong><br><a href="${fixLink}">${fixLink}</a></p>` : ''}
+        ${fixLink && !waiting ? `<p><strong>Send the customer this link to update their card and retry:</strong><br><a href="${fixLink}">${fixLink}</a></p>` : ''}
         <p><a href="${adminLink}">View in Admin Panel</a></p>
     `;
 
     try {
-        await sendEmail(`Payment Failed - ${customerName}`, emailHtml);
+        await sendEmail(waiting ? `Payment did not go through, will retry - ${customerName}` : `Payment Failed - ${customerName}`, emailHtml);
         console.log('Payment failed email sent');
     } catch (error) {
         console.error('Error sending payment failed email:', error);
