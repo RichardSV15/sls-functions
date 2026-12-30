@@ -2000,7 +2000,11 @@ export const sendPaymentReceivedNotification = functions
                 ? 'How: The customer tried the same card again on the link'
                 : paymentData.fixedVia === 'new_card'
                     ? 'How: The customer entered a different card on the link'
-                    : null;
+                    // The admin's "Try the card again" button (website:
+                    // app/api/admin/subscriptions/[id]/retry-card).
+                    : paymentData.fixedVia === 'office'
+                        ? `How: ${String(paymentData.fixedBy || '').replace(/[^\x20-\x7E]/g, '').trim() || 'The office'} tried the card again from the admin`
+                        : null;
         const smsBody = withLinkInside([
             'SLS: Payment received!',
             '',
